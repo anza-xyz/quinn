@@ -6,6 +6,7 @@ use rustls::crypto::aws_lc_rs::default_provider;
 use rustls::crypto::ring::default_provider;
 
 use std::{
+    collections::{HashMap, HashSet},
     convert::TryInto,
     future::Future,
     io::{self, IoSliceMut},
@@ -33,6 +34,7 @@ use rustls::{
     RootCertStore,
     pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer},
 };
+use tokio::task::JoinSet;
 use tokio::time::{sleep, timeout};
 use tokio::{
     join,
@@ -43,7 +45,10 @@ use tracing_futures::Instrument as _;
 use tracing_subscriber::EnvFilter;
 use udp::RecvMeta;
 
-use super::{ClientConfig, Endpoint, EndpointConfig, RecvStream, SendStream, TransportConfig};
+use super::{
+    ClientConfig, DatagramId, DatagramOutcome, Endpoint, EndpointConfig, RecvStream,
+    SendAckTrackedError, SendDatagramError, SendStream, TransportConfig,
+};
 
 #[test]
 fn handshake_timeout() {
@@ -298,6 +303,14 @@ impl EndpointFactory {
     }
 
     fn endpoint_with_config(&self, transport_config: TransportConfig) -> Endpoint {
+        self.endpoint_with_socket(transport_config, localhost_socket())
+    }
+
+    fn endpoint_with_socket(
+        &self,
+        transport_config: TransportConfig,
+        socket: Arc<dyn AsyncUdpSocket>,
+    ) -> Endpoint {
         let key = PrivateKeyDer::Pkcs8(self.cert.signing_key.serialize_der().into());
         let transport_config = Arc::new(transport_config);
         let mut server_config =
@@ -306,10 +319,10 @@ impl EndpointFactory {
 
         let mut roots = rustls::RootCertStore::empty();
         roots.add(self.cert.cert.der().clone()).unwrap();
-        let mut endpoint = Endpoint::new(
+        let mut endpoint = Endpoint::new_with_abstract_socket(
             self.endpoint_config.clone(),
             Some(server_config),
-            UdpSocket::bind(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0)).unwrap(),
+            socket,
             Arc::new(TokioRuntime),
         )
         .unwrap();
@@ -476,7 +489,8 @@ impl ProtoServerConfig for BlockingServerConfig {
     }
 }
 
-/// Wraps a socket so that a test can make its next receive fail, which ends the endpoint driver
+/// Wraps a socket so that a test can make its next receive fail, which ends the endpoint driver,
+/// or silently discard what is sent
 #[derive(Debug)]
 struct FailingSocket {
     inner: Arc<dyn AsyncUdpSocket>,
@@ -487,6 +501,7 @@ struct FailingSocket {
 struct SocketFailure {
     armed: AtomicBool,
     recv_waker: Mutex<Option<Waker>>,
+    discard_sends: AtomicBool,
 }
 
 impl SocketFailure {
@@ -505,6 +520,9 @@ impl AsyncUdpSocket for FailingSocket {
     }
 
     fn try_send(&self, transmit: &udp::Transmit) -> io::Result<()> {
+        if self.failure.discard_sends.load(Ordering::SeqCst) {
+            return Ok(());
+        }
         self.inner.try_send(transmit)
     }
 
@@ -1483,6 +1501,209 @@ async fn read_datagrams() {
     assert!(matches!(
         client.read_datagrams(&mut bufs).await,
         Err(crate::ConnectionError::ApplicationClosed(_))
+    ));
+}
+
+/// One outcome read of a connection: a batch of outcomes, or the error that closed it
+type OutcomeRead = (
+    crate::Connection,
+    Result<Vec<(DatagramId, DatagramOutcome)>, crate::ConnectionError>,
+);
+
+async fn read_outcomes(conn: crate::Connection) -> OutcomeRead {
+    let mut outcomes = Vec::new();
+    let result = conn
+        .read_datagram_outcomes(&mut outcomes)
+        .await
+        .map(|_| outcomes);
+    (conn, result)
+}
+
+/// Sends messages to single peers and resends lost ones until acknowledged or past a deadline,
+/// like an outbound loop that owns every connection
+///
+/// The owner keeps every ongoing transfer, so a transfer is always registered before its outcome
+/// is handled and nothing is locked. Each connection has one outcome read in `outcome_reads`; in a
+/// real transport, its `join_next` is one arm of the loop's `select!`. While the owner is busy,
+/// outcomes are not consumed and `send_ack_tracked` pushes back with `TooManyTracked`.
+struct UnicastSender {
+    /// Ongoing transfers by [`stable_id`](crate::Connection::stable_id), then by ID of the
+    /// datagram last sent, which is unique only within its connection
+    ///
+    /// A replaced connection's transfers are wiped by its stable ID, so a new connection to the
+    /// same peer, whose IDs start over, never meets them.
+    transfers: HashMap<usize, HashMap<DatagramId, Transfer>>,
+    outcome_reads: JoinSet<OutcomeRead>,
+    /// Transmissions reported lost or dropped
+    losses: usize,
+}
+
+struct Transfer {
+    message: Bytes,
+    /// Lost transmissions are not resent after this
+    deadline: Instant,
+}
+
+impl UnicastSender {
+    fn new(conns: &[crate::Connection]) -> Self {
+        let mut outcome_reads = JoinSet::new();
+        for conn in conns {
+            outcome_reads.spawn(read_outcomes(conn.clone()));
+        }
+        Self {
+            transfers: HashMap::new(),
+            outcome_reads,
+            losses: 0,
+        }
+    }
+
+    fn send(
+        &mut self,
+        conn: &crate::Connection,
+        message: Bytes,
+        deadline: Instant,
+    ) -> Result<(), SendAckTrackedError> {
+        let id = conn.send_ack_tracked(message.clone())?;
+        self.transfers
+            .entry(conn.stable_id())
+            .or_default()
+            .insert(id, Transfer { message, deadline });
+        Ok(())
+    }
+
+    fn handle(&mut self, (conn, outcomes): OutcomeRead) {
+        let Ok(outcomes) = outcomes else {
+            // Datagrams outstanding at close get no outcome
+            self.transfers.remove(&conn.stable_id());
+            return;
+        };
+        for (id, outcome) in outcomes {
+            let transfer = self
+                .transfers
+                .get_mut(&conn.stable_id())
+                .and_then(|transfers| transfers.remove(&id))
+                .expect("every transfer is registered before its outcome is handled");
+            match outcome {
+                DatagramOutcome::Acked => {}
+                DatagramOutcome::Lost | DatagramOutcome::Dropped => {
+                    self.losses += 1;
+                    if Instant::now() < transfer.deadline {
+                        self.send(&conn, transfer.message, transfer.deadline)
+                            .expect(
+                                "losses are only reported while the connection is open and \
+                             below the tracking limit",
+                            );
+                    }
+                }
+            }
+        }
+        self.outcome_reads.spawn(read_outcomes(conn));
+    }
+
+    /// Handle outcomes until every transfer is acknowledged or given up on
+    async fn settle(&mut self) {
+        while self
+            .transfers
+            .values()
+            .any(|transfers| !transfers.is_empty())
+        {
+            let read = self
+                .outcome_reads
+                .join_next()
+                .await
+                .expect("a connection with ongoing transfers has an outcome read")
+                .expect("outcome reads don't panic and are not aborted");
+            self.handle(read);
+        }
+    }
+}
+
+/// Wait until `conn` has put `count` datagram frames into packets
+async fn wait_for_datagram_frames(conn: &crate::Connection, count: u64) {
+    while conn.stats().frame_tx.datagram < count {
+        sleep(Duration::from_millis(1)).await;
+    }
+}
+
+#[tokio::test]
+async fn ack_tracked_unicast_resends_lost() {
+    let _guard = subscribe();
+    let factory = EndpointFactory::new();
+    let failure = Arc::new(SocketFailure::default());
+    let socket = Arc::new(FailingSocket {
+        inner: localhost_socket(),
+        failure: failure.clone(),
+    });
+    let client = factory.endpoint_with_socket(TransportConfig::default(), socket);
+    let peers = [factory.endpoint(), factory.endpoint(), factory.endpoint()];
+    let mut outbound = Vec::new();
+    let mut inbound = Vec::new();
+    for peer in &peers {
+        let (conn, peer_conn) = join!(
+            client
+                .connect(peer.local_addr().unwrap(), "localhost")
+                .unwrap(),
+            async { peer.accept().await.unwrap().await }
+        );
+        outbound.push(conn.unwrap());
+        inbound.push(peer_conn.unwrap());
+    }
+    let mut sender = UnicastSender::new(&outbound);
+    let deadline = Instant::now() + Duration::from_secs(10);
+
+    // Discard the first transmission of every message
+    failure.discard_sends.store(true, Ordering::SeqCst);
+    let messages = [&b"one"[..], b"two", b"three"];
+    for conn in &outbound {
+        let frames = conn.stats().frame_tx.datagram + messages.len() as u64;
+        for message in messages {
+            sender
+                .send(conn, Bytes::from_static(message), deadline)
+                .unwrap();
+        }
+        wait_for_datagram_frames(conn, frames).await;
+    }
+    failure.discard_sends.store(false, Ordering::SeqCst);
+
+    timeout(Duration::from_secs(10), sender.settle())
+        .await
+        .expect("lost datagrams are resent and acknowledged");
+    assert!(
+        sender.losses >= outbound.len() * messages.len(),
+        "every discarded datagram is reported lost"
+    );
+    for conn in &inbound {
+        let mut received = HashSet::new();
+        while received.len() < messages.len() {
+            received.insert(conn.read_datagram().await.unwrap());
+        }
+        assert!(messages.iter().all(|&message| received.contains(message)));
+    }
+
+    // A transfer outstanding when its connection closes is given up, others still complete
+    failure.discard_sends.store(true, Ordering::SeqCst);
+    for conn in &outbound {
+        let frames = conn.stats().frame_tx.datagram + 1;
+        sender
+            .send(conn, Bytes::from_static(b"late"), deadline)
+            .unwrap();
+        wait_for_datagram_frames(conn, frames).await;
+    }
+    let closed = &outbound[0];
+    closed.close(0u32.into(), b"done");
+    failure.discard_sends.store(false, Ordering::SeqCst);
+    timeout(Duration::from_secs(10), sender.settle())
+        .await
+        .expect("open connections acknowledge the late message");
+    assert!(matches!(
+        closed.read_datagram_outcomes(&mut Vec::new()).await,
+        Err(crate::ConnectionError::LocallyClosed)
+    ));
+    assert!(matches!(
+        sender.send(closed, Bytes::from_static(b"later"), deadline),
+        Err(SendAckTrackedError::Send(
+            SendDatagramError::ConnectionLost(_)
+        ))
     ));
 }
 
