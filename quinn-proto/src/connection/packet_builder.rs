@@ -63,7 +63,14 @@ impl PacketBuilder {
                 )
                 .confidentiality_limit();
             if sent_with_keys.saturating_add(1) == confidentiality_limit {
-                // We still have time to attempt a graceful close
+                // We still have time to attempt a graceful close. Unlike an application-initiated
+                // close, nobody above us knows the connection is going away, so report it as
+                // `ConnectionLost` like `kill` does.
+                if !conn.state.is_closed() {
+                    conn.error = Some(
+                        TransportError::AEAD_LIMIT_REACHED("confidentiality limit reached").into(),
+                    );
+                }
                 conn.close_inner(
                     now,
                     Close::Connection(frame::ConnectionClose {
