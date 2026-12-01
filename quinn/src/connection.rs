@@ -4,6 +4,7 @@ use std::{
     future::Future,
     io, iter,
     net::{IpAddr, SocketAddr},
+    num::NonZeroU64,
     pin::Pin,
     sync::{
         Arc,
@@ -28,8 +29,8 @@ use crate::{
     udp_transmit,
 };
 use proto::{
-    ConnectionError, ConnectionHandle, ConnectionStats, DatagramId, DatagramOutcome, Dir,
-    EndpointEvent, Side, StreamEvent, StreamId, congestion::Controller,
+    ConnectionError, ConnectionHandle, ConnectionStats, DatagramOutcome, Dir, EndpointEvent, Side,
+    StreamEvent, StreamId, congestion::Controller,
 };
 
 /// In-progress connection attempt future
@@ -491,22 +492,24 @@ impl Connection {
     /// Transmit `data` like [`send_datagram()`](Self::send_datagram), and track whether the peer
     /// acknowledges it
     ///
-    /// The returned ID is later paired with the datagram's [`DatagramOutcome`] by
-    /// [`read_datagram_outcomes()`](Self::read_datagram_outcomes).
+    /// `id` is chosen by the application and later paired with the datagram's
+    /// [`DatagramOutcome`] by [`read_datagram_outcomes()`](Self::read_datagram_outcomes). It is
+    /// opaque and need not be unique, but datagrams sharing an ID can't be told apart by their
+    /// outcomes. Choosing it before sending lets the application register the datagram before any
+    /// outcome for it can be read.
     ///
     /// Outcomes must be consumed: once
     /// [`TransportConfig::max_ack_tracked_datagrams`](crate::TransportConfig::max_ack_tracked_datagrams)
     /// tracked datagrams have no consumed outcome, this fails with
     /// [`SendAckTrackedError::TooManyTracked`] until `read_datagram_outcomes()` drains some.
-    pub fn send_ack_tracked(&self, data: Bytes) -> Result<DatagramId, SendAckTrackedError> {
+    pub fn send_ack_tracked(&self, data: Bytes, id: NonZeroU64) -> Result<(), SendAckTrackedError> {
         let conn = &mut *self.0.state.lock("send_ack_tracked");
         if let Some(x) = &conn.error {
             return Err(SendDatagramError::ConnectionLost(x.clone()).into());
         }
-        let id = conn
-            .inner
+        conn.inner
             .datagrams()
-            .send_ack_tracked(data)
+            .send_ack_tracked(data, id)
             .map_err(|e| match e {
                 proto::SendAckTrackedError::Send(e) => {
                     SendDatagramError::from_dropping_send(e).into()
@@ -516,7 +519,7 @@ impl Connection {
                 }
             })?;
         conn.wake();
-        Ok(id)
+        Ok(())
     }
 
     /// Receive outcomes of datagrams sent with [`send_ack_tracked()`](Self::send_ack_tracked)
@@ -531,7 +534,7 @@ impl Connection {
     /// This method is cancellation safe. If this does not resolve, no outcomes were consumed.
     pub fn read_datagram_outcomes<'a>(
         &'a self,
-        outcomes: &'a mut Vec<(DatagramId, DatagramOutcome)>,
+        outcomes: &'a mut Vec<(NonZeroU64, DatagramOutcome)>,
     ) -> ReadDatagramOutcomes<'a> {
         ReadDatagramOutcomes {
             conn: &self.0,
@@ -966,7 +969,7 @@ pin_project! {
     /// Future produced by [`Connection::read_datagram_outcomes`]
     pub struct ReadDatagramOutcomes<'a> {
         conn: &'a ConnectionRef,
-        outcomes: &'a mut Vec<(DatagramId, DatagramOutcome)>,
+        outcomes: &'a mut Vec<(NonZeroU64, DatagramOutcome)>,
         #[pin]
         notify: Notified<'a>,
     }

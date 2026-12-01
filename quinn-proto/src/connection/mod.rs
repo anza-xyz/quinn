@@ -46,9 +46,7 @@ mod cid_state;
 use cid_state::CidState;
 
 mod datagrams;
-pub use datagrams::{
-    DatagramId, DatagramOutcome, Datagrams, SendAckTrackedError, SendDatagramError,
-};
+pub use datagrams::{DatagramOutcome, Datagrams, SendAckTrackedError, SendDatagramError};
 use datagrams::{DatagramState, PacketDatagramIds};
 
 mod mtud;

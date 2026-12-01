@@ -302,7 +302,7 @@ pub(super) struct SentPacket {
     ///
     /// The actual application data is stored with the stream state.
     pub(super) stream_frames: frame::StreamMetaVec,
-    /// Ack-tracked datagrams carried by the packet
+    /// IDs of the ack-tracked datagrams carried by the packet
     pub(super) ack_tracked_datagrams: PacketDatagramIds,
 }
 

@@ -34,30 +34,34 @@ impl Datagrams<'_> {
     /// Queue a datagram like [`send(data, true)`](Self::send), and report whether the peer
     /// acknowledges it
     ///
-    /// The returned ID is later paired with the datagram's [`DatagramOutcome`] by
-    /// [`poll_outcome`](Self::poll_outcome), signalled by `Event::DatagramOutcomes`. No outcome
-    /// is reported for datagrams outstanding when the connection closes.
+    /// `id` is chosen by the application and later paired with the datagram's
+    /// [`DatagramOutcome`] by [`poll_outcome`](Self::poll_outcome), signalled by
+    /// `Event::DatagramOutcomes`. It is opaque and need not be unique, but datagrams sharing an
+    /// ID can't be told apart by their outcomes. No outcome is reported for datagrams
+    /// outstanding when the connection closes.
     ///
     /// Fails with [`SendAckTrackedError::TooManyTracked`] while
     /// [`TransportConfig::max_ack_tracked_datagrams`](crate::TransportConfig::max_ack_tracked_datagrams)
     /// tracked datagrams have no consumed outcome.
-    pub fn send_ack_tracked(&mut self, data: Bytes) -> Result<DatagramId, SendAckTrackedError> {
+    pub fn send_ack_tracked(
+        &mut self,
+        data: Bytes,
+        id: NonZeroU64,
+    ) -> Result<(), SendAckTrackedError> {
         self.check_size(data.len())?;
-        let state = &self.conn.datagrams;
-        if state.outstanding_ack_tracked >= self.conn.config.max_ack_tracked_datagrams {
+        if self.conn.datagrams.outstanding_ack_tracked >= self.conn.config.max_ack_tracked_datagrams
+        {
             return Err(SendAckTrackedError::TooManyTracked(data));
         }
-        let id = DatagramId(NonZeroU64::MIN.saturating_add(state.last_ack_tracked_id));
         let drop = true;
         self.enqueue(data, drop, Some(id))?;
-        let state = &mut self.conn.datagrams;
-        state.last_ack_tracked_id = id.0.get();
-        state.outstanding_ack_tracked += 1;
-        Ok(id)
+        self.conn.datagrams.outstanding_ack_tracked += 1;
+        Ok(())
     }
 
-    /// Take the next outcome of a datagram sent with [`send_ack_tracked`](Self::send_ack_tracked)
-    pub fn poll_outcome(&mut self) -> Option<(DatagramId, DatagramOutcome)> {
+    /// Take the ID and outcome of the next resolved datagram sent with
+    /// [`send_ack_tracked`](Self::send_ack_tracked)
+    pub fn poll_outcome(&mut self) -> Option<(NonZeroU64, DatagramOutcome)> {
         let state = &mut self.conn.datagrams;
         let outcome = state.outcomes.pop_front()?;
         state.outstanding_ack_tracked -= 1;
@@ -85,7 +89,7 @@ impl Datagrams<'_> {
         &mut self,
         data: Bytes,
         drop: bool,
-        id: Option<DatagramId>,
+        id: Option<NonZeroU64>,
     ) -> Result<(), SendDatagramError> {
         let send_buffer_size = self.conn.config.datagram_send_buffer_size;
         let state = &mut self.conn.datagrams;
@@ -160,15 +164,11 @@ impl Datagrams<'_> {
     }
 }
 
-/// Identifies a datagram sent with [`Datagrams::send_ack_tracked`], unique within a connection
-// `NonZeroU64` keeps `Option<DatagramId>` in every queued datagram at 8 bytes
-#[derive(Debug, Copy, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct DatagramId(NonZeroU64);
-
-/// IDs of the ack-tracked datagrams carried by one packet, inline for the common single datagram
+/// IDs of the ack-tracked datagrams carried by one packet, inline for the common single
+/// datagram
 ///
-/// Elements are always `Some`: `TinyVec` needs a `Default` item, which `DatagramId` lacks.
-pub(super) type PacketDatagramIds = TinyVec<[Option<DatagramId>; 1]>;
+/// Elements are always `Some`: `TinyVec` needs a `Default` item, which `NonZeroU64` lacks.
+pub(super) type PacketDatagramIds = TinyVec<[Option<NonZeroU64>; 1]>;
 
 /// What happened to a datagram sent with [`Datagrams::send_ack_tracked`]
 #[derive(Debug, Copy, Clone, PartialEq, Eq, Hash)]
@@ -193,12 +193,11 @@ pub(super) struct DatagramState {
     pub(super) outgoing: DatagramBuffer,
     pub(super) send_blocked: bool,
     /// Outcomes of ack-tracked datagrams not yet taken by the application
-    outcomes: VecDeque<(DatagramId, DatagramOutcome)>,
+    outcomes: VecDeque<(NonZeroU64, DatagramOutcome)>,
     /// Whether `outcomes` grew since `Event::DatagramOutcomes` was last emitted
     outcomes_event_pending: bool,
     /// Ack-tracked datagrams that are queued, in flight, or in `outcomes`
     outstanding_ack_tracked: usize,
-    last_ack_tracked_id: u64,
 }
 
 impl DatagramState {
@@ -287,8 +286,8 @@ impl DatagramState {
         dropped_any
     }
 
-    /// Record `outcome` for the ack-tracked datagrams `ids`, skipping `None`
-    pub(super) fn resolve(&mut self, ids: &[Option<DatagramId>], outcome: DatagramOutcome) {
+    /// Record `outcome` for the ack-tracked datagrams with `ids`, skipping `None`
+    pub(super) fn resolve(&mut self, ids: &[Option<NonZeroU64>], outcome: DatagramOutcome) {
         let len = self.outcomes.len();
         self.outcomes
             .extend(ids.iter().flatten().map(|&id| (id, outcome)));
@@ -339,7 +338,7 @@ impl DatagramState {
 pub(super) struct QueuedDatagram {
     frame: Datagram,
     /// Set if sent with [`Datagrams::send_ack_tracked`], `None` for incoming datagrams
-    id: Option<DatagramId>,
+    id: Option<NonZeroU64>,
 }
 
 #[derive(Default)]
@@ -390,7 +389,7 @@ mod tests {
             frame: Datagram {
                 data: Bytes::from_static(data),
             },
-            id: id.map(|id| DatagramId(NonZeroU64::new(id).expect("IDs start at 1"))),
+            id: id.map(|id| NonZeroU64::new(id).expect("test ids are nonzero")),
         }
     }
 
@@ -463,7 +462,7 @@ mod tests {
         assert!(state.drop_oversized(10));
 
         let dropped = [1, 2].map(|id| {
-            let id = DatagramId(NonZeroU64::new(id).expect("IDs start at 1"));
+            let id = NonZeroU64::new(id).expect("test ids are nonzero");
             (id, DatagramOutcome::Dropped)
         });
         assert!(state.outcomes.iter().eq(&dropped));

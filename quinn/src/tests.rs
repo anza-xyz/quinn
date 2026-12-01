@@ -11,6 +11,7 @@ use std::{
     future::Future,
     io::{self, IoSliceMut},
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket},
+    num::NonZeroU64,
     pin::{Pin, pin},
     str,
     sync::{
@@ -46,8 +47,8 @@ use tracing_subscriber::EnvFilter;
 use udp::RecvMeta;
 
 use super::{
-    ClientConfig, DatagramId, DatagramOutcome, Endpoint, EndpointConfig, RecvStream,
-    SendAckTrackedError, SendDatagramError, SendStream, TransportConfig,
+    ClientConfig, DatagramOutcome, Endpoint, EndpointConfig, RecvStream, SendAckTrackedError,
+    SendDatagramError, SendStream, TransportConfig,
 };
 
 #[test]
@@ -1507,7 +1508,7 @@ async fn read_datagrams() {
 /// One outcome read of a connection: a batch of outcomes, or the error that closed it
 type OutcomeRead = (
     crate::Connection,
-    Result<Vec<(DatagramId, DatagramOutcome)>, crate::ConnectionError>,
+    Result<Vec<(NonZeroU64, DatagramOutcome)>, crate::ConnectionError>,
 );
 
 async fn read_outcomes(conn: crate::Connection) -> OutcomeRead {
@@ -1528,11 +1529,12 @@ async fn read_outcomes(conn: crate::Connection) -> OutcomeRead {
 /// outcomes are not consumed and `send_ack_tracked` pushes back with `TooManyTracked`.
 struct UnicastSender {
     /// Ongoing transfers by [`stable_id`](crate::Connection::stable_id), then by ID of the
-    /// datagram last sent, which is unique only within its connection
+    /// datagram last sent
     ///
-    /// A replaced connection's transfers are wiped by its stable ID, so a new connection to the
-    /// same peer, whose IDs start over, never meets them.
-    transfers: HashMap<usize, HashMap<DatagramId, Transfer>>,
+    /// A closed connection's transfers are wiped by its stable ID.
+    transfers: HashMap<usize, HashMap<NonZeroU64, Transfer>>,
+    /// ID of the next datagram sent, unique across connections
+    next_id: NonZeroU64,
     outcome_reads: JoinSet<OutcomeRead>,
     /// Transmissions reported lost or dropped
     losses: usize,
@@ -1552,6 +1554,7 @@ impl UnicastSender {
         }
         Self {
             transfers: HashMap::new(),
+            next_id: NonZeroU64::MIN,
             outcome_reads,
             losses: 0,
         }
@@ -1563,7 +1566,9 @@ impl UnicastSender {
         message: Bytes,
         deadline: Instant,
     ) -> Result<(), SendAckTrackedError> {
-        let id = conn.send_ack_tracked(message.clone())?;
+        let id = self.next_id;
+        conn.send_ack_tracked(message.clone(), id)?;
+        self.next_id = id.checked_add(1).expect("id counter does not overflow");
         self.transfers
             .entry(conn.stable_id())
             .or_default()

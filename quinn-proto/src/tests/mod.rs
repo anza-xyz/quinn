@@ -2,6 +2,7 @@ use std::{
     convert::TryInto,
     iter, mem,
     net::{Ipv4Addr, Ipv6Addr, SocketAddr},
+    num::NonZeroU64,
     sync::{Arc, Mutex},
 };
 
@@ -2687,10 +2688,10 @@ fn ack_tracked_datagram_acked() {
     let mut pair = Pair::default();
     let (client_ch, _) = pair.connect();
     let drop = true;
+    let id = NonZeroU64::MIN;
 
-    let id = pair
-        .client_datagrams(client_ch)
-        .send_ack_tracked(Bytes::from_static(b"tracked"))
+    pair.client_datagrams(client_ch)
+        .send_ack_tracked(Bytes::from_static(b"tracked"), id)
         .unwrap();
     pair.client_datagrams(client_ch)
         .send(Bytes::from_static(b"untracked"), drop)
@@ -2713,10 +2714,10 @@ fn ack_tracked_datagram_lost() {
     let _guard = subscribe();
     let mut pair = Pair::default();
     let (client_ch, _) = pair.connect();
+    let id = NonZeroU64::MIN;
 
-    let id = pair
-        .client_datagrams(client_ch)
-        .send_ack_tracked(Bytes::from_static(b"tracked"))
+    pair.client_datagrams(client_ch)
+        .send_ack_tracked(Bytes::from_static(b"tracked"), id)
         .unwrap();
     pair.client.drive(pair.time, pair.server.addr);
     assert_eq!(
@@ -2743,14 +2744,15 @@ fn ack_tracked_datagram_limit() {
     config.transport_config(Arc::new(transport));
     let mut pair = Pair::default();
     let (client_ch, _) = pair.connect_with(config);
+    let first = NonZeroU64::MIN;
+    let second = first.saturating_add(1);
 
-    let first = pair
-        .client_datagrams(client_ch)
-        .send_ack_tracked(Bytes::from_static(b"first"))
+    pair.client_datagrams(client_ch)
+        .send_ack_tracked(Bytes::from_static(b"first"), first)
         .unwrap();
     assert_eq!(
         pair.client_datagrams(client_ch)
-            .send_ack_tracked(Bytes::from_static(b"second")),
+            .send_ack_tracked(Bytes::from_static(b"second"), second),
         Err(SendAckTrackedError::TooManyTracked(Bytes::from_static(
             b"second"
         )))
@@ -2760,18 +2762,16 @@ fn ack_tracked_datagram_limit() {
     pair.drive();
     assert_matches!(
         pair.client_datagrams(client_ch)
-            .send_ack_tracked(Bytes::from_static(b"second")),
+            .send_ack_tracked(Bytes::from_static(b"second"), second),
         Err(SendAckTrackedError::TooManyTracked(_))
     );
     assert_eq!(
         pair.client_datagrams(client_ch).poll_outcome(),
         Some((first, DatagramOutcome::Acked))
     );
-    let second = pair
-        .client_datagrams(client_ch)
-        .send_ack_tracked(Bytes::from_static(b"second"))
+    pair.client_datagrams(client_ch)
+        .send_ack_tracked(Bytes::from_static(b"second"), second)
         .unwrap();
-    assert_ne!(first, second);
 }
 
 #[test]
