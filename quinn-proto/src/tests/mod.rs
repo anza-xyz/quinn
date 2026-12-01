@@ -2,6 +2,7 @@ use std::{
     convert::TryInto,
     iter, mem,
     net::{Ipv4Addr, Ipv6Addr, SocketAddr},
+    num::NonZeroU64,
     sync::{Arc, Mutex},
 };
 
@@ -2679,6 +2680,98 @@ fn datagram_unsupported() {
         Err(e) => panic!("unexpected error: {e}"),
         Ok(_) => panic!("unexpected success"),
     }
+}
+
+#[test]
+fn ack_tracked_datagram_acked() {
+    let _guard = subscribe();
+    let mut pair = Pair::default();
+    let (client_ch, _) = pair.connect();
+    let drop = true;
+    let id = NonZeroU64::MIN;
+
+    pair.client_datagrams(client_ch)
+        .send_ack_tracked(Bytes::from_static(b"tracked"), id)
+        .unwrap();
+    pair.client_datagrams(client_ch)
+        .send(Bytes::from_static(b"untracked"), drop)
+        .unwrap();
+    pair.drive();
+
+    assert!(
+        pair.client_datagrams(client_ch).take_new_outcomes_ready(),
+        "acknowledging the tracked datagram signals a new outcome"
+    );
+    assert_eq!(
+        pair.client_datagrams(client_ch).poll_outcome(),
+        Some((id, DatagramOutcome::Acked))
+    );
+    assert_eq!(pair.client_datagrams(client_ch).poll_outcome(), None);
+}
+
+#[test]
+fn ack_tracked_datagram_lost() {
+    let _guard = subscribe();
+    let mut pair = Pair::default();
+    let (client_ch, _) = pair.connect();
+    let id = NonZeroU64::MIN;
+
+    pair.client_datagrams(client_ch)
+        .send_ack_tracked(Bytes::from_static(b"tracked"), id)
+        .unwrap();
+    pair.client.drive(pair.time, pair.server.addr);
+    assert_eq!(
+        pair.client.outbound.len(),
+        1,
+        "datagram should be sent in a single packet"
+    );
+    pair.client.outbound.clear();
+    pair.drive();
+
+    assert_eq!(
+        pair.client_datagrams(client_ch).poll_outcome(),
+        Some((id, DatagramOutcome::Lost))
+    );
+    assert_eq!(pair.client_datagrams(client_ch).poll_outcome(), None);
+}
+
+#[test]
+fn ack_tracked_datagram_limit() {
+    let _guard = subscribe();
+    let mut transport = TransportConfig::default();
+    transport.max_ack_tracked_datagrams(1);
+    let mut config = client_config();
+    config.transport_config(Arc::new(transport));
+    let mut pair = Pair::default();
+    let (client_ch, _) = pair.connect_with(config);
+    let first = NonZeroU64::MIN;
+    let second = first.saturating_add(1);
+
+    pair.client_datagrams(client_ch)
+        .send_ack_tracked(Bytes::from_static(b"first"), first)
+        .unwrap();
+    assert_eq!(
+        pair.client_datagrams(client_ch)
+            .send_ack_tracked(Bytes::from_static(b"second"), second),
+        Err(SendAckTrackedError::TooManyTracked(Bytes::from_static(
+            b"second"
+        )))
+    );
+
+    // The slot stays taken once resolved, until the outcome is consumed
+    pair.drive();
+    assert_matches!(
+        pair.client_datagrams(client_ch)
+            .send_ack_tracked(Bytes::from_static(b"second"), second),
+        Err(SendAckTrackedError::TooManyTracked(_))
+    );
+    assert_eq!(
+        pair.client_datagrams(client_ch).poll_outcome(),
+        Some((first, DatagramOutcome::Acked))
+    );
+    pair.client_datagrams(client_ch)
+        .send_ack_tracked(Bytes::from_static(b"second"), second)
+        .unwrap();
 }
 
 #[test]
