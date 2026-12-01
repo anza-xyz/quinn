@@ -6,6 +6,7 @@ use rustls::crypto::aws_lc_rs::default_provider;
 use rustls::crypto::ring::default_provider;
 
 use std::{
+    any::Any,
     convert::TryInto,
     future::Future,
     io::{self, IoSliceMut},
@@ -21,11 +22,14 @@ use std::{
 
 use crate::runtime::{AsyncTimer, AsyncUdpSocket, Runtime as _, TokioRuntime, UdpPoller};
 use crate::{Duration, Instant};
-use bytes::Bytes;
+use bytes::{Bytes, BytesMut};
 use proto::{
     ConnectionId, RandomConnectionIdGenerator,
     crypto::rustls::{QuicClientConfig, QuicServerConfig},
-    crypto::{Keys, ServerConfig as ProtoServerConfig, Session, UnsupportedVersion},
+    crypto::{
+        ClientConfig as ProtoClientConfig, CryptoError, ExportKeyingMaterialError, HeaderKey,
+        KeyPair, Keys, PacketKey, ServerConfig as ProtoServerConfig, Session, UnsupportedVersion,
+    },
     transport_parameters::TransportParameters,
 };
 use rand::{Rng, SeedableRng, rngs::StdRng};
@@ -726,6 +730,204 @@ async fn wait_closed(conn: &crate::Connection) -> crate::ConnectionError {
     timeout(Duration::from_secs(5), conn.closed())
         .await
         .unwrap()
+}
+
+/// Client crypto whose Handshake packet key reports its confidentiality limit as reached on the
+/// first packet, standing in for a peer that makes us send 2^23 Handshake packets
+struct HandshakeLimitClientConfig(Arc<QuicClientConfig>);
+
+impl ProtoClientConfig for HandshakeLimitClientConfig {
+    fn start_session(
+        self: Arc<Self>,
+        version: u32,
+        server_name: &str,
+        params: &TransportParameters,
+    ) -> Result<Box<dyn Session>, proto::ConnectError> {
+        let inner = self.0.clone().start_session(version, server_name, params)?;
+        Ok(Box::new(HandshakeLimitSession {
+            inner,
+            wrapped_handshake_keys: false,
+        }))
+    }
+}
+
+struct HandshakeLimitSession {
+    inner: Box<dyn Session>,
+    wrapped_handshake_keys: bool,
+}
+
+impl Session for HandshakeLimitSession {
+    fn initial_keys(&self, dst_cid: &ConnectionId, side: proto::Side) -> Keys {
+        self.inner.initial_keys(dst_cid, side)
+    }
+
+    fn handshake_data(&self) -> Option<Box<dyn Any>> {
+        self.inner.handshake_data()
+    }
+
+    fn peer_identity(&self) -> Option<Box<dyn Any>> {
+        self.inner.peer_identity()
+    }
+
+    fn early_crypto(&self) -> Option<(Box<dyn HeaderKey>, Box<dyn PacketKey>)> {
+        self.inner.early_crypto()
+    }
+
+    fn early_data_accepted(&self) -> Option<bool> {
+        self.inner.early_data_accepted()
+    }
+
+    fn is_handshaking(&self) -> bool {
+        self.inner.is_handshaking()
+    }
+
+    fn read_handshake(&mut self, buf: &[u8]) -> Result<bool, proto::TransportError> {
+        self.inner.read_handshake(buf)
+    }
+
+    fn transport_parameters(&self) -> Result<Option<TransportParameters>, proto::TransportError> {
+        self.inner.transport_parameters()
+    }
+
+    fn write_handshake(&mut self, buf: &mut Vec<u8>) -> Option<Keys> {
+        let mut keys = self.inner.write_handshake(buf)?;
+        // The first keys handed out are the Handshake keys
+        if !self.wrapped_handshake_keys {
+            self.wrapped_handshake_keys = true;
+            keys.packet.local = Box::new(LimitOnFirstUseKey {
+                inner: keys.packet.local,
+                reported: AtomicBool::new(false),
+            });
+        }
+        Some(keys)
+    }
+
+    fn next_1rtt_keys(&mut self) -> Option<KeyPair<Box<dyn PacketKey>>> {
+        self.inner.next_1rtt_keys()
+    }
+
+    fn is_valid_retry(&self, orig_dst_cid: &ConnectionId, header: &[u8], payload: &[u8]) -> bool {
+        self.inner.is_valid_retry(orig_dst_cid, header, payload)
+    }
+
+    fn export_keying_material(
+        &self,
+        output: &mut [u8],
+        label: &[u8],
+        context: &[u8],
+    ) -> Result<(), ExportKeyingMaterialError> {
+        self.inner.export_keying_material(output, label, context)
+    }
+}
+
+/// Reports a confidentiality limit of 1 the first time it is asked, which makes the first packet
+/// sent with this key take the graceful close path, and no limit afterwards so the hard limit
+/// (`kill`) is never hit
+struct LimitOnFirstUseKey {
+    inner: Box<dyn PacketKey>,
+    reported: AtomicBool,
+}
+
+impl PacketKey for LimitOnFirstUseKey {
+    fn encrypt(&self, packet: u64, buf: &mut [u8], header_len: usize) {
+        self.inner.encrypt(packet, buf, header_len)
+    }
+
+    fn decrypt(
+        &self,
+        packet: u64,
+        header: &[u8],
+        payload: &mut BytesMut,
+    ) -> Result<(), CryptoError> {
+        self.inner.decrypt(packet, header, payload)
+    }
+
+    fn tag_len(&self) -> usize {
+        self.inner.tag_len()
+    }
+
+    fn confidentiality_limit(&self) -> u64 {
+        match self.reported.swap(true, Ordering::SeqCst) {
+            false => 1,
+            true => u64::MAX,
+        }
+    }
+
+    fn integrity_limit(&self) -> u64 {
+        self.inner.integrity_limit()
+    }
+}
+
+/// Reaching the AEAD confidentiality limit on Handshake keys closes the connection gracefully
+/// without the application asking for it. That close must reach the application as an error, and
+/// the connection driver must not panic once the connection drains.
+#[tokio::test]
+async fn handshake_confidentiality_limit_closes_cleanly() {
+    let _guard = subscribe();
+    let factory = EndpointFactory::new();
+    let server = factory.endpoint();
+    let server_addr = server.local_addr().unwrap();
+
+    let mut roots = RootCertStore::empty();
+    roots.add(factory.cert.cert.der().clone()).unwrap();
+    let client_crypto = rustls::ClientConfig::builder_with_provider(default_provider().into())
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .unwrap()
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    let client_config = ClientConfig::new(Arc::new(HandshakeLimitClientConfig(Arc::new(
+        QuicClientConfig::try_from(client_crypto).unwrap(),
+    ))));
+    let client = Endpoint::client(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0)).unwrap();
+
+    let accept = tokio::spawn(async move {
+        let conn = server.accept().await.expect("incoming").await?;
+        Ok::<_, crate::ConnectionError>(wait_closed(&conn).await)
+    });
+    let client_error = match client
+        .connect_with(client_config, server_addr, "localhost")
+        .unwrap()
+        .await
+    {
+        Ok(conn) => wait_closed(&conn).await,
+        Err(e) => e,
+    };
+    let server_error = match await_connection_error(accept).await {
+        Ok(e) | Err(e) => e,
+    };
+
+    match client_error {
+        crate::ConnectionError::TransportError(e) => {
+            assert_eq!(
+                e.code,
+                proto::TransportErrorCode::AEAD_LIMIT_REACHED,
+                "client should report the confidentiality limit"
+            );
+        }
+        e => panic!("unexpected client close reason: {e:?}"),
+    }
+    // The close is still graceful on the wire: the server learns why
+    match server_error {
+        crate::ConnectionError::ConnectionClosed(close) => {
+            assert_eq!(
+                close.error_code,
+                proto::TransportErrorCode::AEAD_LIMIT_REACHED,
+                "server should receive the client's CONNECTION_CLOSE"
+            );
+        }
+        e => panic!("unexpected server close reason: {e:?}"),
+    }
+    // The connection drains and the driver finishes without panicking
+    wait_idle(&client).await;
+}
+
+async fn await_connection_error(
+    task: tokio::task::JoinHandle<Result<crate::ConnectionError, crate::ConnectionError>>,
+) -> Result<crate::ConnectionError, crate::ConnectionError> {
+    timeout(Duration::from_secs(5), task)
+        .await
+        .expect("server should observe the close")
+        .expect("server task should not panic")
 }
 
 #[tokio::test]

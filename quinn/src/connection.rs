@@ -17,7 +17,7 @@ use pin_project_lite::pin_project;
 use rustc_hash::FxHashMap;
 use thiserror::Error;
 use tokio::sync::{Notify, futures::Notified, mpsc, oneshot};
-use tracing::{Instrument, Span, debug_span};
+use tracing::{Instrument, Span, debug, debug_span};
 
 use crate::{
     ConnectionEvent, Duration, Instant, VarInt,
@@ -290,7 +290,10 @@ impl Future for ConnectionDriver {
             return Poll::Pending;
         }
         if conn.error.is_none() {
-            unreachable!("drained connections always have an error");
+            // The protocol layer closed the connection on its own without reporting a reason.
+            // Treat it as a local close so that pending operations and `closed()` resolve.
+            debug!("connection drained without a reported error");
+            conn.terminate(ConnectionError::LocallyClosed, &self.conn.shared);
         }
         Poll::Ready(Ok(()))
     }
