@@ -35,10 +35,9 @@ impl Datagrams<'_> {
     /// acknowledges it
     ///
     /// `id` is chosen by the application and later paired with the datagram's
-    /// [`DatagramOutcome`] by [`poll_outcome`](Self::poll_outcome), signalled by
-    /// `Event::DatagramOutcomes`. It is opaque and need not be unique, but datagrams sharing an
-    /// ID can't be told apart by their outcomes. No outcome is reported for datagrams
-    /// outstanding when the connection closes.
+    /// [`DatagramOutcome`] by [`poll_outcome`](Self::poll_outcome). It is opaque and need not be
+    /// unique, but datagrams sharing an ID can't be told apart by their outcomes. No outcome is
+    /// reported for datagrams outstanding when the connection closes.
     ///
     /// Fails with [`SendAckTrackedError::TooManyTracked`] while
     /// [`TransportConfig::max_ack_tracked_datagrams`](crate::TransportConfig::max_ack_tracked_datagrams)
@@ -66,6 +65,14 @@ impl Datagrams<'_> {
         let outcome = state.outcomes.pop_front()?;
         state.outstanding_ack_tracked -= 1;
         Some(outcome)
+    }
+
+    /// Whether new outcomes became available for [`poll_outcome`](Self::poll_outcome) since the
+    /// previous call
+    ///
+    /// Returns `true` once per batch of new outcomes, even if earlier ones are still unread.
+    pub fn take_new_outcomes_ready(&mut self) -> bool {
+        mem::take(&mut self.conn.datagrams.new_outcomes_ready)
     }
 
     fn check_size(&self, len: usize) -> Result<(), SendDatagramError> {
@@ -194,8 +201,8 @@ pub(super) struct DatagramState {
     pub(super) send_blocked: bool,
     /// Outcomes of ack-tracked datagrams not yet taken by the application
     outcomes: VecDeque<(NonZeroU64, DatagramOutcome)>,
-    /// Whether `outcomes` grew since `Event::DatagramOutcomes` was last emitted
-    outcomes_event_pending: bool,
+    /// Whether `outcomes` grew since [`Datagrams::take_new_outcomes_ready`] was last called
+    new_outcomes_ready: bool,
     /// Ack-tracked datagrams that are queued, in flight, or in `outcomes`
     outstanding_ack_tracked: usize,
 }
@@ -291,12 +298,7 @@ impl DatagramState {
         let len = self.outcomes.len();
         self.outcomes
             .extend(ids.iter().flatten().map(|&id| (id, outcome)));
-        self.outcomes_event_pending |= self.outcomes.len() > len;
-    }
-
-    /// Whether `Event::DatagramOutcomes` should be emitted, clearing the request
-    pub(super) fn take_outcomes_event(&mut self) -> bool {
-        mem::take(&mut self.outcomes_event_pending)
+        self.new_outcomes_ready |= self.outcomes.len() > len;
     }
 
     /// Attempt to write a datagram frame into `buf`, consuming it from `self.outgoing`
@@ -466,8 +468,10 @@ mod tests {
             (id, DatagramOutcome::Dropped)
         });
         assert!(state.outcomes.iter().eq(&dropped));
-        assert!(state.take_outcomes_event());
-        assert!(!state.take_outcomes_event());
+        assert!(
+            state.new_outcomes_ready,
+            "dropping tracked datagrams signals new outcomes"
+        );
     }
 }
 

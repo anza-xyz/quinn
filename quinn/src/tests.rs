@@ -1513,8 +1513,9 @@ type OutcomeRead = (
 
 async fn read_outcomes(conn: crate::Connection) -> OutcomeRead {
     let mut outcomes = Vec::new();
+    let limit = usize::MAX;
     let result = conn
-        .read_datagram_outcomes(&mut outcomes)
+        .read_datagram_outcomes(&mut outcomes, limit)
         .await
         .map(|_| outcomes);
     (conn, result)
@@ -1700,8 +1701,9 @@ async fn ack_tracked_unicast_resends_lost() {
     timeout(Duration::from_secs(10), sender.settle())
         .await
         .expect("open connections acknowledge the late message");
+    let limit = 1;
     assert!(matches!(
-        closed.read_datagram_outcomes(&mut Vec::new()).await,
+        closed.read_datagram_outcomes(&mut Vec::new(), limit).await,
         Err(crate::ConnectionError::LocallyClosed)
     ));
     assert!(matches!(

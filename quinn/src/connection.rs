@@ -524,10 +524,13 @@ impl Connection {
 
     /// Receive outcomes of datagrams sent with [`send_ack_tracked()`](Self::send_ack_tracked)
     ///
-    /// Waits until at least one outcome is available, then appends all available outcomes to
-    /// `outcomes` and returns how many were appended. Datagrams outstanding when the connection
-    /// closes get no outcome: once the remaining outcomes are drained, the connection error is
-    /// returned.
+    /// Waits until at least one outcome is available, then appends up to `limit` available
+    /// outcomes to `outcomes` and returns how many were appended. The rest stay buffered for the
+    /// next call. Datagrams outstanding when the connection closes get no outcome: once the
+    /// remaining outcomes are drained, the connection error is returned.
+    ///
+    /// Returns `Ok(0)` immediately if `limit` is zero. Pass
+    /// `outcomes.capacity() - outcomes.len()` to avoid reallocating `outcomes`.
     ///
     /// Concurrent callers split the outcomes between them, so a single consumer is expected.
     ///
@@ -535,10 +538,12 @@ impl Connection {
     pub fn read_datagram_outcomes<'a>(
         &'a self,
         outcomes: &'a mut Vec<(NonZeroU64, DatagramOutcome)>,
+        limit: usize,
     ) -> ReadDatagramOutcomes<'a> {
         ReadDatagramOutcomes {
             conn: &self.0,
             outcomes,
+            limit,
             notify: self.0.shared.datagram_outcomes.notified(),
         }
     }
@@ -970,6 +975,7 @@ pin_project! {
     pub struct ReadDatagramOutcomes<'a> {
         conn: &'a ConnectionRef,
         outcomes: &'a mut Vec<(NonZeroU64, DatagramOutcome)>,
+        limit: usize,
         #[pin]
         notify: Notified<'a>,
     }
@@ -979,12 +985,15 @@ impl Future for ReadDatagramOutcomes<'_> {
     type Output = Result<usize, ConnectionError>;
     fn poll(self: Pin<&mut Self>, ctx: &mut Context<'_>) -> Poll<Self::Output> {
         let mut this = self.project();
+        if *this.limit == 0 {
+            return Poll::Ready(Ok(0));
+        }
         let mut state = this.conn.state.lock("ReadDatagramOutcomes::poll");
         // As in `ReadDatagram`, buffered outcomes take precedence over `state.error`
         let mut datagrams = state.inner.datagrams();
         let before = this.outcomes.len();
         this.outcomes
-            .extend(iter::from_fn(|| datagrams.poll_outcome()));
+            .extend(iter::from_fn(|| datagrams.poll_outcome()).take(*this.limit));
         let n = this.outcomes.len() - before;
         if n > 0 {
             return Poll::Ready(Ok(n));
@@ -1324,9 +1333,6 @@ impl State {
                 DatagramsUnblocked => {
                     shared.datagrams_unblocked.notify_waiters();
                 }
-                DatagramOutcomes => {
-                    shared.datagram_outcomes.notify_waiters();
-                }
                 Stream(StreamEvent::Readable { id }) => wake_stream(id, &mut self.blocked_readers),
                 Stream(StreamEvent::Available { dir }) => {
                     // Might mean any number of streams are ready, so we wake up everyone
@@ -1338,6 +1344,10 @@ impl State {
                     wake_stream(id, &mut self.blocked_writers);
                 }
             }
+        }
+        // Outcomes have no `Event`, so check for new ones on every driver pass
+        if self.inner.datagrams().take_new_outcomes_ready() {
+            shared.datagram_outcomes.notify_waiters();
         }
     }
 

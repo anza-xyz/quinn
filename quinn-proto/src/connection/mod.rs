@@ -398,10 +398,6 @@ impl Connection {
             return Some(x);
         }
 
-        if self.datagrams.take_outcomes_event() {
-            return Some(Event::DatagramOutcomes);
-        }
-
         if let Some(event) = self.streams.poll() {
             return Some(Event::Stream(event));
         }
@@ -4094,10 +4090,6 @@ pub enum Event {
     DatagramReceived,
     /// One or more application datagrams have been sent after blocking
     DatagramsUnblocked,
-    /// Outcomes of one or more ack-tracked datagrams are ready
-    ///
-    /// Retrieve them with [`Datagrams::poll_outcome`].
-    DatagramOutcomes,
 }
 
 fn get_max_ack_delay(params: &TransportParameters) -> Duration {

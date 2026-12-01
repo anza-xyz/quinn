@@ -2698,9 +2698,9 @@ fn ack_tracked_datagram_acked() {
         .unwrap();
     pair.drive();
 
-    assert_matches!(
-        pair.client_conn_mut(client_ch).poll(),
-        Some(Event::DatagramOutcomes)
+    assert!(
+        pair.client_datagrams(client_ch).take_new_outcomes_ready(),
+        "acknowledging the tracked datagram signals a new outcome"
     );
     assert_eq!(
         pair.client_datagrams(client_ch).poll_outcome(),
