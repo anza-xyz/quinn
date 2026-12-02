@@ -10,8 +10,10 @@ use crate::{Duration, Instant, TransportError, shared::IssuedCid};
 pub(super) struct CidState {
     /// Timestamp when issued cids should be retired
     retire_timestamp: VecDeque<CidTimestamp>,
-    /// Number of local connection IDs that have been issued in NEW_CONNECTION_ID frames.
-    issued: u64,
+    /// One past the highest sequence number of a local connection ID sent to the peer
+    ///
+    /// Handshake CIDs count as sent; later ones count once written into a NEW_CONNECTION_ID frame.
+    sent_bound: u64,
     /// Sequence numbers of local connection IDs not yet retired by the peer
     active_seq: FxHashSet<u64>,
     /// Sequence number the peer has already retired all CIDs below at our request via `retire_prior_to`
@@ -38,7 +40,7 @@ impl CidState {
         }
         let mut this = Self {
             retire_timestamp: VecDeque::new(),
-            issued,
+            sent_bound: issued,
             active_seq,
             prev_retire_seq: 0,
             retire_seq: 0,
@@ -138,13 +140,17 @@ impl CidState {
             Some(cid) => cid,
             None => return,
         };
-        self.issued += ids.len() as u64;
         // Record the timestamp of CID with the largest seq number
         let sequence = last_cid.sequence;
         ids.iter().for_each(|frame| {
             self.active_seq.insert(frame.sequence);
         });
         self.track_lifetime(sequence, now);
+    }
+
+    /// Update CidState for a NEW_CONNECTION_ID frame written into an outgoing packet
+    pub(crate) fn on_new_cid_sent(&mut self, sequence: u64) {
+        self.sent_bound = self.sent_bound.max(sequence.saturating_add(1));
     }
 
     /// Update CidState for receipt of a `RETIRE_CONNECTION_ID` frame
@@ -160,13 +166,15 @@ impl CidState {
                 "RETIRE_CONNECTION_ID when CIDs aren't in use",
             ));
         }
-        if sequence > self.issued {
+        // RFC 9000 §19.16: a sequence number greater than any previously sent to the peer is a
+        // PROTOCOL_VIOLATION.
+        if sequence >= self.sent_bound {
             debug!(
                 sequence,
-                "got RETIRE_CONNECTION_ID for unissued sequence number"
+                "got RETIRE_CONNECTION_ID for unsent sequence number"
             );
             return Err(TransportError::PROTOCOL_VIOLATION(
-                "RETIRE_CONNECTION_ID for unissued sequence number",
+                "RETIRE_CONNECTION_ID for unsent sequence number",
             ));
         }
         self.active_seq.remove(&sequence);
