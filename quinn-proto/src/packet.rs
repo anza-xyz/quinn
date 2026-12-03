@@ -4,7 +4,7 @@ use bytes::{Buf, BufMut, Bytes, BytesMut};
 use thiserror::Error;
 
 use crate::{
-    ConnectionId,
+    ConnectionId, VarInt,
     coding::{self, BufExt, BufMutExt},
     crypto,
 };
@@ -769,8 +769,10 @@ impl PacketNumber {
         //
         // The following code calculates a candidate value and makes sure it's within the packet
         // number window.
-        let candidate = (expected & !mask) | truncated;
-        if expected.checked_sub(hwin).is_some_and(|x| candidate <= x) {
+        let max = VarInt::MAX.into_inner();
+        // Use the last valid window if the next expected number exceeds the limit.
+        let candidate = (expected.min(max) & !mask) | truncated;
+        if candidate <= max - win && expected.checked_sub(hwin).is_some_and(|x| candidate <= x) {
             candidate + win
         } else if candidate > expected + hwin && candidate > win {
             candidate - win
@@ -937,6 +939,48 @@ mod tests {
                         .expand(expected)
                 );
             }
+        }
+    }
+
+    #[test]
+    fn pn_expand_at_limit() {
+        let limit = 1u64 << 62;
+        for number in [
+            PacketNumber::U8(0),
+            PacketNumber::U16(0),
+            PacketNumber::U24(0),
+            PacketNumber::U32(0),
+        ] {
+            let win = 1u64 << (number.len() * 8);
+            // Do not wrap the last decoding window into an invalid packet number.
+            assert_eq!(number.expand(limit - 1), limit - win);
+            assert_eq!(number.expand(limit - win / 2), limit - win);
+            // Keep using the last valid window after receiving the maximum.
+            assert_eq!(number.expand(limit), limit - win);
+            // The preceding window must still wrap forward normally.
+            assert_eq!(number.expand(limit - win - 1), limit - win);
+        }
+        for number in [
+            PacketNumber::U8(1 << 7),
+            PacketNumber::U16(1 << 15),
+            PacketNumber::U24(1 << 23),
+            PacketNumber::U32(1 << 31),
+        ] {
+            let win = 1u64 << (number.len() * 8);
+            // The half-window boundary must also stay below the limit.
+            assert_eq!(number.expand(limit - 1), limit - win / 2);
+            assert_eq!(number.expand(limit), limit - win / 2);
+        }
+        for number in [
+            PacketNumber::U8(u8::MAX),
+            PacketNumber::U16(u16::MAX),
+            PacketNumber::U24(0xff_ffff),
+            PacketNumber::U32(u32::MAX),
+        ] {
+            // The largest valid packet number and reordered packets remain decodable,
+            // including after the receiver has already observed the maximum.
+            assert_eq!(number.expand(limit - 1), limit - 1);
+            assert_eq!(number.expand(limit), limit - 1);
         }
     }
 
