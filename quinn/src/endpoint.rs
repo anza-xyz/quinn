@@ -32,7 +32,7 @@ use rustc_hash::FxHashMap;
 #[cfg(all(not(wasm_browser), any(feature = "aws-lc-rs", feature = "ring"),))]
 use socket2::{Domain, Protocol, Socket, Type};
 use tokio::sync::{Notify, futures::Notified, mpsc};
-use tracing::{Instrument, Span};
+use tracing::{Instrument, Span, trace};
 use udp::{BATCH_SIZE, RecvMeta};
 
 use crate::{
@@ -259,8 +259,7 @@ impl Endpoint {
 
         // Update connection socket references
         for sender in inner.recv_state.connections.senders.values() {
-            // Ignoring errors from dropped connections
-            let _ = sender.send(ConnectionEvent::Rebind(inner.socket.clone()));
+            sender.send_control(ConnectionEvent::Rebind(inner.socket.clone()));
         }
         if let Some(driver) = inner.driver.take() {
             // Ensure the driver can register for wake-ups from the new socket
@@ -302,8 +301,7 @@ impl Endpoint {
         let mut endpoint = self.inner.state.lock().unwrap();
         endpoint.recv_state.connections.close = Some((error_code, reason.clone()));
         for sender in endpoint.recv_state.connections.senders.values() {
-            // Ignoring errors from dropped connections
-            let _ = sender.send(ConnectionEvent::Close {
+            sender.send_control(ConnectionEvent::Close {
                 error_code,
                 reason: reason.clone(),
             });
@@ -348,6 +346,8 @@ pub struct EndpointStats {
     pub refused_handshakes: u64,
     /// Cummulative number of Quic handshakes ignored on this [Endpoint]
     pub ignored_handshakes: u64,
+    /// Cumulative number of datagrams dropped because their connection's queue was full
+    pub connection_queue_drops: u64,
 }
 
 /// A future that drives IO on an endpoint
@@ -535,16 +535,26 @@ impl State {
         self.recv_state.recv_limiter.start_cycle(get_time);
         if let Some(socket) = &self.prev_socket {
             // We don't care about the `PollProgress` from old sockets.
-            let poll_res =
-                self.recv_state
-                    .poll_socket(cx, &mut self.inner, &**socket, &*self.runtime, now);
+            let poll_res = self.recv_state.poll_socket(
+                cx,
+                &mut self.inner,
+                &mut self.stats,
+                &**socket,
+                &*self.runtime,
+                now,
+            );
             if poll_res.is_err() {
                 self.prev_socket = None;
             }
         };
-        let poll_res =
-            self.recv_state
-                .poll_socket(cx, &mut self.inner, &*self.socket, &*self.runtime, now);
+        let poll_res = self.recv_state.poll_socket(
+            cx,
+            &mut self.inner,
+            &mut self.stats,
+            &*self.socket,
+            &*self.runtime,
+            now,
+        );
         self.recv_state.recv_limiter.finish_cycle(get_time);
         let poll_res = poll_res?;
         if poll_res.received_connection_packet {
@@ -574,14 +584,12 @@ impl State {
             let Some(event) = self.inner.handle_event(ch, event) else {
                 continue;
             };
-            // Ignoring errors from dropped connections that haven't yet been cleaned up
-            let _ = self
-                .recv_state
+            self.recv_state
                 .connections
                 .senders
-                .get_mut(&ch)
+                .get(&ch)
                 .unwrap()
-                .send(ConnectionEvent::Proto(event));
+                .send_control(ConnectionEvent::Proto(event));
         }
 
         true
@@ -636,7 +644,7 @@ fn proto_ecn(ecn: udp::EcnCodepoint) -> proto::EcnCodepoint {
 #[derive(Debug)]
 struct ConnectionSet {
     /// Senders for communicating with the endpoint's connections
-    senders: FxHashMap<ConnectionHandle, mpsc::UnboundedSender<ConnectionEvent>>,
+    senders: FxHashMap<ConnectionHandle, ConnectionEventSender>,
     /// Stored to give out clones to new ConnectionInners
     sender: mpsc::UnboundedSender<(ConnectionHandle, EndpointEvent)>,
     /// Set if the endpoint has been manually closed
@@ -652,13 +660,12 @@ impl ConnectionSet {
         driver_lost: bool,
         runtime: Arc<dyn Runtime>,
     ) -> Connecting {
-        let (send, recv) = mpsc::unbounded_channel();
+        let (send, recv) = connection_events();
         if let Some((error_code, ref reason)) = self.close {
-            send.send(ConnectionEvent::Close {
+            send.send_control(ConnectionEvent::Close {
                 error_code,
                 reason: reason.clone(),
-            })
-            .unwrap();
+            });
         }
         match driver_lost {
             // Close the event channel before spawning the connection driver, so it cannot
@@ -673,6 +680,92 @@ impl ConnectionSet {
 
     fn is_empty(&self) -> bool {
         self.senders.is_empty()
+    }
+}
+
+/// Limit on bytes of received datagrams queued for one connection
+const CONNECTION_QUEUE_LIMIT: usize = 256 * 1024;
+
+/// Creates the channel carrying events from the endpoint driver to one connection driver
+///
+/// Received datagrams are bounded by a byte counter shared by both ends: each is charged against
+/// it, and dropped by [`ConnectionEventSender::send_datagram`] if the charge would exceed
+/// [`CONNECTION_QUEUE_LIMIT`]. The receiver releases the charge as it takes each datagram. The channel itself stays
+/// unbounded because events generated by the endpoint (`Close`, `Rebind`, replies to the
+/// connection's own endpoint events) must never be dropped and must stay ordered relative to
+/// datagrams.
+fn connection_events() -> (ConnectionEventSender, ConnectionEventReceiver) {
+    let (send, recv) = mpsc::unbounded_channel();
+    let queued_bytes = Arc::new(AtomicUsize::new(0));
+    let sender = ConnectionEventSender {
+        events: send,
+        queued_bytes: queued_bytes.clone(),
+    };
+    let receiver = ConnectionEventReceiver {
+        events: recv,
+        queued_bytes,
+    };
+    (sender, receiver)
+}
+
+/// The endpoint's end of a connection's event channel
+#[derive(Debug)]
+struct ConnectionEventSender {
+    /// Events paired with the bytes charged for them; `0` for events that are not charged
+    events: mpsc::UnboundedSender<(ConnectionEvent, usize)>,
+    /// Bytes charged for datagrams sent but not yet received
+    queued_bytes: Arc<AtomicUsize>,
+}
+
+impl ConnectionEventSender {
+    /// Queues an event generated by the endpoint itself; never dropped
+    fn send_control(&self, event: ConnectionEvent) {
+        // Ignoring errors from dropped connections that haven't yet been cleaned up
+        let _ = self.events.send((event, 0));
+    }
+
+    /// Queues the event for a received datagram of `len` bytes
+    ///
+    /// The datagram is charged `len` plus the size of the queued event, so that empty datagrams
+    /// are bounded too. Returns `false`, dropping the event, if the charge would take the queue
+    /// past [`CONNECTION_QUEUE_LIMIT`].
+    #[must_use]
+    fn send_datagram(&self, event: ConnectionEvent, len: usize) -> bool {
+        if self.events.is_closed() {
+            // The connection is gone but not yet cleaned up; its counter is no longer drained
+            return true;
+        }
+        let charge = len.saturating_add(size_of::<(ConnectionEvent, usize)>());
+        // Every send happens with the endpoint locked, so between this load and the add below
+        // the counter can only decrease, which keeps the check conservative.
+        let queued_bytes = self.queued_bytes.load(Ordering::Relaxed);
+        if queued_bytes.saturating_add(charge) > CONNECTION_QUEUE_LIMIT {
+            return false;
+        }
+        self.queued_bytes.fetch_add(charge, Ordering::Relaxed);
+        // Ignoring errors from a connection that was dropped since the check above
+        let _ = self.events.send((event, charge));
+        true
+    }
+}
+
+/// The connection's end of its event channel
+#[derive(Debug)]
+pub(crate) struct ConnectionEventReceiver {
+    events: mpsc::UnboundedReceiver<(ConnectionEvent, usize)>,
+    queued_bytes: Arc<AtomicUsize>,
+}
+
+impl ConnectionEventReceiver {
+    /// Takes the next event, releasing the bytes charged for it
+    pub(crate) fn poll_recv(&mut self, cx: &mut Context<'_>) -> Poll<Option<ConnectionEvent>> {
+        self.events.poll_recv(cx).map(|event| {
+            let (event, charge) = event?;
+            if charge != 0 {
+                self.queued_bytes.fetch_sub(charge, Ordering::Relaxed);
+            }
+            Some(event)
+        })
     }
 }
 
@@ -822,6 +915,7 @@ impl RecvState {
         &mut self,
         cx: &mut Context,
         endpoint: &mut proto::Endpoint,
+        stats: &mut EndpointStats,
         socket: &dyn AsyncUdpSocket,
         runtime: &dyn Runtime,
         now: Instant,
@@ -847,6 +941,7 @@ impl RecvState {
                         let mut data: BytesMut = buf[0..meta.len].into();
                         while !data.is_empty() {
                             let buf = data.split_to(meta.stride.min(data.len()));
+                            let len = buf.len();
                             let mut response_buffer = Vec::new();
                             match endpoint.handle(
                                 now,
@@ -866,14 +961,17 @@ impl RecvState {
                                     }
                                 }
                                 Some(DatagramEvent::ConnectionEvent(handle, event)) => {
-                                    // Ignoring errors from dropped connections that haven't yet been cleaned up
                                     received_connection_packet = true;
-                                    let _ = self
+                                    let queued = self
                                         .connections
                                         .senders
-                                        .get_mut(&handle)
+                                        .get(&handle)
                                         .unwrap()
-                                        .send(ConnectionEvent::Proto(event));
+                                        .send_datagram(ConnectionEvent::Proto(event), len);
+                                    if !queued {
+                                        stats.connection_queue_drops += 1;
+                                        trace!(id = handle.0, "connection queue full, dropping");
+                                    }
                                 }
                                 Some(DatagramEvent::Response(transmit)) => {
                                     respond(transmit, &response_buffer, socket);
@@ -937,6 +1035,47 @@ mod tests {
     use crate::{UdpPoller, runtime::TokioRuntime};
 
     #[test]
+    fn datagrams_over_queue_limit_are_dropped_but_control_events_are_not() {
+        fn close_event() -> ConnectionEvent {
+            ConnectionEvent::Close {
+                error_code: VarInt::from_u32(0),
+                reason: Bytes::new(),
+            }
+        }
+        let mut cx = Context::from_waker(Waker::noop());
+        let (send, mut recv) = connection_events();
+        // Exactly 4 datagrams fit
+        let len = CONNECTION_QUEUE_LIMIT / 4 - size_of::<(ConnectionEvent, usize)>();
+
+        for _ in 0..4 {
+            assert!(send.send_datagram(close_event(), len));
+        }
+        assert!(
+            !send.send_datagram(close_event(), len),
+            "datagram over the limit must be dropped"
+        );
+        send.send_control(close_event());
+
+        // Each received datagram releases its charge immediately
+        assert!(matches!(recv.poll_recv(&mut cx), Poll::Ready(Some(_))));
+        assert!(send.send_datagram(close_event(), len));
+        assert!(!send.send_datagram(close_event(), len));
+
+        // 3 + 1 datagrams remain, plus the control event
+        for _ in 0..5 {
+            assert!(matches!(recv.poll_recv(&mut cx), Poll::Ready(Some(_))));
+        }
+        assert!(recv.poll_recv(&mut cx).is_pending());
+        assert_eq!(send.queued_bytes.load(Ordering::Relaxed), 0);
+
+        // A dropped connection is not reported as a full queue
+        drop(recv);
+        for _ in 0..5 {
+            assert!(send.send_datagram(close_event(), len));
+        }
+    }
+
+    #[test]
     fn ignored_receive_errors_respect_work_budget() {
         let mut endpoint =
             proto::Endpoint::new(Arc::new(EndpointConfig::default()), None, true, None);
@@ -952,11 +1091,19 @@ mod tests {
         let socket = ErrorSocket {
             remaining: Mutex::new(5),
         };
+        let mut stats = EndpointStats::default();
         let mut cx = Context::from_waker(Waker::noop());
         for (remaining, keep_going) in [(3, true), (1, true), (0, false)] {
             state.recv_limiter.start_cycle(|| now);
             let progress = state
-                .poll_socket(&mut cx, &mut endpoint, &socket, &TokioRuntime, now)
+                .poll_socket(
+                    &mut cx,
+                    &mut endpoint,
+                    &mut stats,
+                    &socket,
+                    &TokioRuntime,
+                    now,
+                )
                 .unwrap();
             state.recv_limiter.finish_cycle(|| now);
             assert_eq!(*socket.remaining.lock().unwrap(), remaining);
