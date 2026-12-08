@@ -20,7 +20,8 @@ use tokio::sync::{Notify, futures::Notified, mpsc, oneshot};
 use tracing::{Instrument, Span, debug, debug_span};
 
 use crate::{
-    ConnectionEvent, Duration, Instant, VarInt,
+    ConnectionEvent, Duration, IO_LOOP_BOUND, Instant, VarInt,
+    endpoint::ConnectionEventReceiver,
     mutex::Mutex,
     recv_stream::RecvStream,
     runtime::{AsyncTimer, AsyncUdpSocket, Runtime, UdpPoller},
@@ -45,7 +46,7 @@ impl Connecting {
         handle: ConnectionHandle,
         conn: proto::Connection,
         endpoint_events: mpsc::UnboundedSender<(ConnectionHandle, EndpointEvent)>,
-        conn_events: mpsc::UnboundedReceiver<ConnectionEvent>,
+        conn_events: ConnectionEventReceiver,
         socket: Arc<dyn AsyncUdpSocket>,
         runtime: Arc<dyn Runtime>,
     ) -> Self {
@@ -263,11 +264,15 @@ impl Future for ConnectionDriver {
         let conn = &mut *self.conn.state.lock("poll");
         let _guard = self.span.enter();
 
-        if let Err(e) = conn.process_conn_events(&self.conn.shared, cx) {
-            conn.terminate(e, &self.conn.shared);
-            return Poll::Ready(Ok(()));
-        }
-        let mut keep_going = conn.drive_transmit(cx).inspect_err(|_| {
+        // Events left over because of the loop bound need another iteration
+        let mut keep_going = match conn.process_conn_events(&self.conn.shared, cx) {
+            Ok(events_pending) => events_pending,
+            Err(e) => {
+                conn.terminate(e, &self.conn.shared);
+                return Poll::Ready(Ok(()));
+            }
+        };
+        keep_going |= conn.drive_transmit(cx).inspect_err(|_| {
             // Transmit failed, so close the connection and clean state before returning the error.
             if !conn.inner.is_closed() {
                 conn.implicit_close(&self.conn.shared);
@@ -978,7 +983,7 @@ impl ConnectionRef {
         handle: ConnectionHandle,
         conn: proto::Connection,
         endpoint_events: mpsc::UnboundedSender<(ConnectionHandle, EndpointEvent)>,
-        conn_events: mpsc::UnboundedReceiver<ConnectionEvent>,
+        conn_events: ConnectionEventReceiver,
         on_handshake_data: oneshot::Sender<()>,
         on_connected: oneshot::Sender<bool>,
         socket: Arc<dyn AsyncUdpSocket>,
@@ -1076,7 +1081,7 @@ pub(crate) struct State {
     connected: bool,
     timer: Option<Pin<Box<dyn AsyncTimer>>>,
     timer_deadline: Option<Instant>,
-    conn_events: mpsc::UnboundedReceiver<ConnectionEvent>,
+    conn_events: ConnectionEventReceiver,
     endpoint_events: mpsc::UnboundedSender<(ConnectionHandle, EndpointEvent)>,
     pub(crate) blocked_writers: FxHashMap<StreamId, Waker>,
     pub(crate) blocked_readers: FxHashMap<StreamId, Waker>,
@@ -1167,13 +1172,15 @@ impl State {
         }
     }
 
+    /// Returns whether events may remain because [`IO_LOOP_BOUND`] events were processed
+    ///
     /// If this returns `Err`, the endpoint is dead, so the driver should exit immediately.
     fn process_conn_events(
         &mut self,
         shared: &Shared,
         cx: &mut Context,
-    ) -> Result<(), ConnectionError> {
-        loop {
+    ) -> Result<bool, ConnectionError> {
+        for _ in 0..IO_LOOP_BOUND {
             match self.conn_events.poll_recv(cx) {
                 Poll::Ready(Some(ConnectionEvent::Rebind(socket))) => {
                     self.socket = socket;
@@ -1194,10 +1201,11 @@ impl State {
                     }));
                 }
                 Poll::Pending => {
-                    return Ok(());
+                    return Ok(false);
                 }
             }
         }
+        Ok(true)
     }
 
     fn forward_app_events(&mut self, shared: &Shared) {
