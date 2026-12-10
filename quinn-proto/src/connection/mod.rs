@@ -2264,6 +2264,11 @@ impl Connection {
         ecn: Option<EcnCodepoint>,
         partial_decode: PartialDecode,
     ) {
+        // A drained connection is finished (RFC 9000 §10.2), processing any packets for it is useless.
+        if self.state.is_drained() {
+            return;
+        }
+
         if let Some(decoded) = packet_crypto::unprotect_header(
             partial_decode,
             &self.spaces,
@@ -2380,8 +2385,29 @@ impl Connection {
             }
         };
 
+        self.finish_packet(now, remote, result, was_closed, was_drained);
+    }
+
+    /// Apply the state transitions that follow processing a packet.
+    fn finish_packet(
+        &mut self,
+        now: Instant,
+        remote: SocketAddr,
+        result: Result<(), ConnectionError>,
+        was_closed: bool,
+        was_drained: bool,
+    ) {
         // State transitions for error cases
-        if let Err(conn_err) = result {
+        if matches!(self.state, State::Draining | State::Drained) {
+            // Once draining has begun, packet errors no longer change the state or the recorded
+            // close reason; only a stateless reset still moves Draining to Drained. Above all,
+            // the state must never leave Drained: the endpoint frees a drained connection's
+            // handle and may reuse it for a new connection, so a connection that stopped being
+            // drained would later be drained again under a handle that is no longer its own.
+            if let Err(ConnectionError::Reset) = result {
+                self.state = State::Drained;
+            }
+        } else if let Err(conn_err) = result {
             self.error = Some(conn_err.clone());
             self.state = match conn_err {
                 ConnectionError::ApplicationClosed(reason) => State::closed(reason),
