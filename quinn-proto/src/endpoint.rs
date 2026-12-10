@@ -109,6 +109,12 @@ impl Endpoint {
         event: EndpointEvent,
     ) -> Option<ConnectionEvent> {
         use EndpointEventInner::*;
+        if !event.is_drained() && !self.connections.contains(ch.0) {
+            // As for an unknown connection being drained below, this indicates a bug. Ignore the
+            // event rather than panicking on the lookup of a handle that is no longer allocated.
+            error!(id = ch.0, "event for unknown connection");
+            return None;
+        }
         match event.0 {
             NeedIdentifiers(now, n) => {
                 return Some(self.send_new_identifiers(now, ch, n));
