@@ -1487,6 +1487,14 @@ impl Connection {
         }
     }
 
+    /// Most stream data the peer may send before the application reads some
+    ///
+    /// The connection receive window, or the windows of all streams the peer may send on if they
+    /// add up to less.
+    pub fn effective_receive_window(&self) -> u64 {
+        self.streams.effective_receive_window()
+    }
+
     fn on_ack_received(
         &mut self,
         now: Instant,
