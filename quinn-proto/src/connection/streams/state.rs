@@ -930,6 +930,18 @@ impl StreamsState {
         self.allocated_remote_count[dir as usize]
     }
 
+    pub(crate) fn send_window(&self) -> u64 {
+        self.send_window
+    }
+
+    /// The connection receive window, or the windows of all streams the peer may send on if they
+    /// add up to less
+    pub(crate) fn effective_receive_window(&self) -> u64 {
+        let streams = self.recv.len() as u64;
+        self.receive_window
+            .min(self.stream_receive_window.saturating_mul(streams))
+    }
+
     pub(crate) fn set_send_window(&mut self, send_window: u64) {
         self.send_window = send_window;
     }
