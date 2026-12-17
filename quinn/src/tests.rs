@@ -49,6 +49,7 @@ use udp::RecvMeta;
 
 use super::{
     ClientConfig, Endpoint, EndpointConfig, RecvBuffers, RecvStream, SendStream, TransportConfig,
+    VarInt,
 };
 
 #[test]
@@ -185,6 +186,50 @@ fn read_after_close() {
         let msg = stream.read_to_end(usize::MAX).await.expect("read_to_end");
         assert_eq!(msg, MSG);
     });
+}
+
+/// The limit on a connection's queue of received datagrams follows its receive windows
+#[tokio::test]
+async fn connection_queue_limit_follows_receive_windows() {
+    let _guard = subscribe();
+    let mut transport = TransportConfig::default();
+    transport
+        .receive_window(VarInt::from_u32(1 << 20))
+        .stream_receive_window(VarInt::from_u32(1024))
+        .max_concurrent_bidi_streams(VarInt::from_u32(0))
+        .max_concurrent_uni_streams(VarInt::from_u32(512));
+    let endpoint = endpoint_with_config(transport);
+    let (_client, server) = tokio::join!(
+        async {
+            endpoint
+                .connect(endpoint.local_addr().unwrap(), "localhost")
+                .unwrap()
+                .await
+                .unwrap()
+        },
+        async { endpoint.accept().await.unwrap().await.unwrap() },
+    );
+
+    // The connection driver picks up window changes when it next runs
+    async fn wait_for_queue_limit(conn: &crate::Connection, limit: usize) {
+        let changed = timeout(Duration::from_secs(5), async {
+            while conn.queue_limit() != limit {
+                sleep(Duration::from_millis(1)).await;
+            }
+        });
+        if changed.await.is_err() {
+            panic!("queue limit is {} instead of {limit}", conn.queue_limit());
+        }
+    }
+
+    // 512 streams of 1 KiB
+    wait_for_queue_limit(&server, 512 * 1024).await;
+    // Capped by the connection receive window
+    server.set_max_concurrent_uni_streams(VarInt::from_u32(2048));
+    wait_for_queue_limit(&server, 1 << 20).await;
+    // Never below the minimum
+    server.set_receive_window(VarInt::from_u32(1000));
+    wait_for_queue_limit(&server, 256 * 1024).await;
 }
 
 /// Counts the bytes copied through it

@@ -21,7 +21,7 @@ use tracing::{Instrument, Span, debug, debug_span};
 
 use crate::{
     ConnectionEvent, Duration, IO_LOOP_BOUND, Instant, VarInt,
-    endpoint::ConnectionEventReceiver,
+    endpoint::{ConnectionEventReceiver, connection_queue_limit},
     mutex::Mutex,
     recv_stream::RecvStream,
     runtime::{AsyncTimer, AsyncUdpSocket, Runtime, UdpPoller},
@@ -591,6 +591,12 @@ impl Connection {
     /// Returns connection statistics
     pub fn stats(&self) -> ConnectionStats {
         self.0.state.lock("stats").inner.stats()
+    }
+
+    /// Limit on bytes of received datagrams queued for this connection
+    #[cfg(test)]
+    pub(crate) fn queue_limit(&self) -> usize {
+        self.0.state.lock("queue_limit").conn_events.limit()
     }
 
     /// Current state of the congestion control algorithm, for debugging purposes
@@ -1180,6 +1186,9 @@ impl State {
         shared: &Shared,
         cx: &mut Context,
     ) -> Result<bool, ConnectionError> {
+        // The receive windows can change at runtime
+        self.conn_events
+            .set_limit(connection_queue_limit(&self.inner));
         for _ in 0..IO_LOOP_BOUND {
             match self.conn_events.poll_recv(cx) {
                 Poll::Ready(Some(ConnectionEvent::Rebind(socket))) => {

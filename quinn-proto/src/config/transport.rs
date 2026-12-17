@@ -112,6 +112,9 @@ impl TransportConfig {
     /// stream doesn't monopolize receive buffers, which may otherwise occur if the application
     /// chooses not to read from a large stream for a time while still requiring data on other
     /// streams.
+    ///
+    /// Also limits how many sent packets may await acknowledgement; see
+    /// [`send_window`](Self::send_window).
     pub fn stream_receive_window(&mut self, value: VarInt) -> &mut Self {
         self.stream_receive_window = value;
         self
@@ -123,6 +126,9 @@ impl TransportConfig {
     /// This should be set to at least the expected connection latency multiplied by the maximum
     /// desired throughput. Larger values can be useful to allow maximum throughput within a
     /// stream while another is blocked.
+    ///
+    /// Also limits how many sent packets may await acknowledgement; see
+    /// [`send_window`](Self::send_window).
     pub fn receive_window(&mut self, value: VarInt) -> &mut Self {
         self.receive_window = value;
         self
@@ -140,6 +146,13 @@ impl TransportConfig {
     ///
     /// The limit counts bytes accepted from application buffers. Slices of larger allocations can
     /// retain more memory than this limit accounts for.
+    ///
+    /// The send and receive windows also limit how many sent packets may await acknowledgement:
+    /// twice as many as it takes to carry the larger window in 1200-byte packets, and at least
+    /// 4096. At the limit, ACK-eliciting packets other than loss probes are held back. The receive
+    /// window here is [`receive_window`](Self::receive_window), or
+    /// [`stream_receive_window`](Self::stream_receive_window) times the number of streams the peer
+    /// may send on, if smaller.
     pub fn send_window(&mut self, value: u64) -> &mut Self {
         self.send_window = value;
         self

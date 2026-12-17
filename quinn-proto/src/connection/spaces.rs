@@ -256,6 +256,15 @@ impl PacketSpace {
         forgotten
     }
 
+    /// Number of sent packets awaiting acknowledgement, excluding the non-ACK-eliciting tail
+    ///
+    /// The tail is bounded separately, and only a further ACK-eliciting packet gets it
+    /// acknowledged.
+    pub(super) fn unacked_packets(&self) -> u64 {
+        // A discarded space's `sent_packets` is emptied without updating the tail
+        (self.sent_packets.len() as u64).saturating_sub(self.unacked_non_ack_eliciting_tail)
+    }
+
     /// Whether any congestion-controlled packets in this space are not yet acknowledged or lost
     pub(super) fn has_in_flight(&self) -> bool {
         // The number of non-congestion-controlled (i.e. size == 0) packets in flight at a time

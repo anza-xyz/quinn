@@ -15,7 +15,7 @@ use thiserror::Error;
 use tracing::{debug, error, trace, trace_span, warn};
 
 use crate::{
-    Dir, Duration, EndpointConfig, Frame, Instant, MAX_CID_SIZE, MAX_STREAM_COUNT,
+    Dir, Duration, EndpointConfig, Frame, INITIAL_MTU, Instant, MAX_CID_SIZE, MAX_STREAM_COUNT,
     MIN_INITIAL_SIZE, Side, StreamId, TIMER_GRANULARITY, TokenStore, Transmit, TransportError,
     TransportErrorCode, VarInt,
     cid_queue::CidQueue,
@@ -622,6 +622,14 @@ impl Connection {
                         continue;
                     }
 
+                    // Don't set `congestion_blocked`: the congestion window isn't what holds
+                    // sending back, so acknowledgements shouldn't grow it
+                    if self.spaces[space_id].unacked_packets() >= self.max_unacked_packets() {
+                        space_idx += 1;
+                        trace!("blocked by too many unacknowledged packets");
+                        continue;
+                    }
+
                     // Check whether the next datagram is blocked by pacing
                     let smoothed_rtt = self.path.rtt.get();
                     if let Some(delay) = self.path.pacing.delay(
@@ -1093,6 +1101,21 @@ impl Connection {
         can_send
     }
 
+    /// Limit on packets awaiting acknowledgement in a space; see [`TransportConfig::send_window`]
+    ///
+    /// Congestion control bounds bytes in flight, not packets. Packets in flight mostly carry our
+    /// stream data or respond to the peer's, so derive the limit from the flow control windows,
+    /// doubling it to leave room for retransmissions and for packets carrying little stream data.
+    fn max_unacked_packets(&self) -> u64 {
+        // Room for control and ACK traffic when the windows are small
+        const MIN_MAX_UNACKED_PACKETS: u64 = 4096;
+        let window = Ord::max(
+            self.streams.send_window(),
+            self.streams.effective_receive_window(),
+        );
+        (window / u64::from(INITIAL_MTU / 2)).max(MIN_MAX_UNACKED_PACKETS)
+    }
+
     /// The delay to wait after sending an ACK before bundling the next one.
     ///
     /// This delay prevents waste of peer's resources with processing bundled
@@ -1462,6 +1485,14 @@ impl Connection {
         if self.streams.set_receive_window(receive_window) {
             self.spaces[SpaceId::Data].pending.max_data = true;
         }
+    }
+
+    /// Most stream data the peer may send before the application reads some
+    ///
+    /// The connection receive window, or the windows of all streams the peer may send on if they
+    /// add up to less.
+    pub fn effective_receive_window(&self) -> u64 {
+        self.streams.effective_receive_window()
     }
 
     fn on_ack_received(
@@ -3750,6 +3781,12 @@ impl Connection {
     #[cfg(test)]
     pub(crate) fn path_mtu(&self) -> u16 {
         self.path.current_mtu()
+    }
+
+    /// `PacketSpace::unacked_packets` of the Data space
+    #[cfg(test)]
+    pub(crate) fn unacked_packets(&self) -> u64 {
+        self.spaces[SpaceId::Data].unacked_packets()
     }
 
     /// Whether we have 1-RTT data to send

@@ -4616,6 +4616,58 @@ fn ack_bundled_with_datagrams() {
     );
 }
 
+/// The flow control windows limit the number of packets awaiting acknowledgement
+#[test]
+fn unacked_packets_bounded_by_windows() {
+    let _guard = subscribe();
+    let mut pair = Pair::default();
+    let mut transport = TransportConfig::default();
+    // Keep congestion control from limiting sending
+    let mut congestion = congestion::NewRenoConfig::default();
+    congestion.initial_window(1 << 40);
+    transport
+        .congestion_controller_factory(Arc::new(congestion))
+        .mtu_discovery_config(None)
+        .send_window(0)
+        .receive_window(VarInt::from_u32(7_372_800))
+        .stream_receive_window(VarInt::from_u32(12_000))
+        .max_concurrent_bidi_streams(VarInt::from_u32(0))
+        .max_concurrent_uni_streams(VarInt::from_u32(0));
+    let mut config = client_config();
+    config.transport_config(Arc::new(transport));
+    let (client_ch, _) = pair.connect_with(config);
+
+    // Send PINGs and drop them. Time stands still, so no loss probes are sent.
+    let send_pings = |pair: &mut Pair, count| {
+        for _ in 0..count {
+            pair.client_conn_mut(client_ch).ping();
+            pair.client.drive_outgoing(pair.time);
+            pair.client.outbound.clear();
+        }
+        pair.client_conn_mut(client_ch).unacked_packets()
+    };
+
+    // Both windows are effectively zero: the minimum applies
+    assert_eq!(send_pings(&mut pair, 5_000), 4_096);
+    // Send window: 2 * 4_915_200 / 1200
+    pair.client_conn_mut(client_ch).set_send_window(4_915_200);
+    assert_eq!(send_pings(&mut pair, 5_000), 8_192);
+    // Stream receive windows: 2 * 512 * 12_000 / 1200
+    pair.client_conn_mut(client_ch)
+        .set_max_concurrent_streams(Dir::Uni, VarInt::from_u32(512));
+    assert_eq!(send_pings(&mut pair, 5_000), 10_240);
+    // Capped by the connection receive window: 2 * 7_372_800 / 1200
+    pair.client_conn_mut(client_ch)
+        .set_max_concurrent_streams(Dir::Uni, VarInt::from_u32(1024));
+    assert_eq!(send_pings(&mut pair, 5_000), 12_288);
+
+    // A loss probe gets acknowledged, and the dropped packets are declared lost
+    pair.drive();
+    let conn = pair.client_conn_mut(client_ch);
+    assert!(!conn.is_closed());
+    assert!(conn.unacked_packets() < 16, "{}", conn.unacked_packets());
+}
+
 #[test]
 fn reject_short_idcid() {
     let _guard = subscribe();
