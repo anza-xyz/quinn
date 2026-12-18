@@ -6,10 +6,10 @@ use std::{
 
 use bytes::{Buf, Bytes, BytesMut};
 
-use crate::range_set::RangeSet;
+use crate::{INITIAL_MTU, range_set::RangeSet};
 
 /// Helper to assemble unordered stream frames into an ordered stream
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub(super) struct Assembler {
     state: State,
     data: BinaryHeap<Buffer>,
@@ -22,17 +22,41 @@ pub(super) struct Assembler {
     /// aka the stream offset.
     bytes_read: u64,
     end: u64,
+    /// Bound on the number of distinct spans kept
+    max_chunks: usize,
 }
 
 impl Assembler {
     pub(super) fn new() -> Self {
-        Self::default()
+        Self::with_max_chunks(MAX_CHUNKS)
+    }
+
+    /// Assembler for a stream whose receive window is `stream_receive_window`
+    ///
+    /// Keeps one span per minimum-MTU packet the window can fill, from [`MIN_MAX_CHUNKS`] to
+    /// [`MAX_CHUNKS`].
+    pub(super) fn for_stream(stream_receive_window: u64) -> Self {
+        let max_chunks = (stream_receive_window / u64::from(INITIAL_MTU))
+            .clamp(MIN_MAX_CHUNKS as u64, MAX_CHUNKS as u64);
+        Self::with_max_chunks(max_chunks as usize)
+    }
+
+    fn with_max_chunks(max_chunks: usize) -> Self {
+        Self {
+            state: State::default(),
+            data: BinaryHeap::new(),
+            buffered: 0,
+            allocated: 0,
+            bytes_read: 0,
+            end: 0,
+            max_chunks,
+        }
     }
 
     /// Reset to the initial state
     pub(super) fn reinit(&mut self) {
         let old_data = mem::take(&mut self.data);
-        *self = Self::default();
+        *self = Self::with_max_chunks(self.max_chunks);
         self.data = old_data;
         self.data.clear();
     }
@@ -105,7 +129,10 @@ impl Assembler {
     /// are treated as already delivered and discarded.
     fn defragment(&mut self, start: u64) {
         // Chunks smaller than min_chunk_size are merged regardless of fragmentation
-        let min_chunk_size = max(self.buffered.div_ceil(MAX_CHUNKS), MIN_RETAINED_CHUNK_SIZE);
+        let min_chunk_size = max(
+            self.buffered.div_ceil(self.max_chunks),
+            MIN_RETAINED_CHUNK_SIZE,
+        );
         let new = BinaryHeap::with_capacity(self.data.len());
         let old = mem::replace(&mut self.data, new);
         let mut buffers = old.into_sorted_vec();
@@ -213,10 +240,12 @@ impl Assembler {
         // balance between defragmentation overhead and over-allocation.
         let threshold = 32768.max(buffered * 3 / 2);
         // Small gapped frames hold over-allocation below the threshold, so bound the count too.
-        if over_allocation > threshold || self.data.len() > COMPACT_THRESHOLD {
+        // Above `max_chunks` so a flood of mergeable frames cannot force a defragmentation per frame
+        let compact_threshold = 2 * self.max_chunks;
+        if over_allocation > threshold || self.data.len() > compact_threshold {
             self.defragment(0);
             // ngtcp2 uses a threshold of 4000 -- try to be a little more conservative?
-            if self.data.len() > MAX_CHUNKS {
+            if self.data.len() > self.max_chunks {
                 return Err(TooManyChunks);
             }
         }
@@ -234,6 +263,12 @@ impl Assembler {
         self.data.clear();
         self.buffered = 0;
         self.allocated = 0;
+    }
+}
+
+impl Default for Assembler {
+    fn default() -> Self {
+        Self::new()
     }
 }
 
@@ -358,8 +393,12 @@ pub(crate) struct TooManyChunks;
 /// Bound on the number of distinct spans kept for a stream
 ///
 /// Independent of how much memory those spans over-allocate. A frame is rejected only
-/// if compaction cannot get the count back down to this.
+/// if compaction cannot get the count back down to this. Streams with receive windows smaller than
+/// this many minimum-MTU packets keep proportionally fewer, down to [`MIN_MAX_CHUNKS`].
 const MAX_CHUNKS: usize = 1024;
+
+/// Smallest bound on the number of distinct spans kept for a stream
+const MIN_MAX_CHUNKS: usize = 64;
 
 /// Minimum size of a defragmented chunk that is retained without coalescing.
 ///
@@ -367,16 +406,13 @@ const MAX_CHUNKS: usize = 1024;
 /// being cheap to copy while reducing the overhead of many small buffer nodes.
 const MIN_RETAINED_CHUNK_SIZE: usize = 128;
 
-/// Chunk count past which `insert` compacts before deciding whether to reject
-///
-/// Above `MAX_CHUNKS` so a flood of mergeable frames cannot force a defragmentation
-/// per frame.
-const COMPACT_THRESHOLD: usize = 2 * MAX_CHUNKS;
-
 #[cfg(test)]
 mod test {
     use super::*;
     use assert_matches::assert_matches;
+
+    /// Chunk count past which a default assembler compacts
+    const COMPACT_THRESHOLD: usize = 2 * MAX_CHUNKS;
 
     #[test]
     fn assemble_ordered() {
@@ -796,6 +832,35 @@ mod test {
             max_len > MAX_CHUNKS,
             "buffer compacted on every frame (max observed len {max_len})"
         );
+    }
+
+    #[test]
+    fn max_chunks_follows_stream_receive_window() {
+        let max_chunks = |window| Assembler::for_stream(window).max_chunks;
+        // quinn's default stream receive window
+        assert_eq!(max_chunks(1_250_000), MAX_CHUNKS);
+        assert_eq!(max_chunks(16 << 20), MAX_CHUNKS);
+        assert_eq!(max_chunks(256 * 1024), 218);
+        assert_eq!(max_chunks(4096), MIN_MAX_CHUNKS);
+        assert_eq!(max_chunks(0), MIN_MAX_CHUNKS);
+    }
+
+    #[test]
+    fn small_window_bounds_gapped_chunks() {
+        let mut x = Assembler::for_stream(4096);
+        for _ in 0..2 {
+            // One-byte chunks after gaps can neither be read nor merged
+            for i in 0..2 * MIN_MAX_CHUNKS as u64 {
+                x.insert(2 * i + 1, Bytes::from_static(b"a"), 1).unwrap();
+            }
+            let offset = 4 * MIN_MAX_CHUNKS as u64 + 1;
+            assert_matches!(
+                x.insert(offset, Bytes::from_static(b"a"), 1),
+                Err(TooManyChunks)
+            );
+            // The bound survives reuse
+            x.reinit();
+        }
     }
 
     fn next_unordered(x: &mut Assembler) -> Chunk {

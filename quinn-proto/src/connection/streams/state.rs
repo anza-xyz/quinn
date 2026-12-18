@@ -1206,6 +1206,40 @@ mod tests {
         assert_eq!(server.write_limit(), 24);
     }
 
+    /// A stream with a small receive window keeps proportionally few gapped spans
+    #[test]
+    fn small_stream_window_bounds_gaps() {
+        let mut client = StreamsState::new(
+            Side::Client,
+            1u32.into(),
+            1u32.into(),
+            1024 * 1024,
+            (1024 * 1024u32).into(),
+            4096u32.into(),
+        );
+        let id = StreamId::new(Side::Server, Dir::Uni, 0);
+        let mut gapped_byte = |offset| {
+            let data = Bytes::from_static(&[0]);
+            client.received(
+                frame::Stream {
+                    id,
+                    offset,
+                    fin: false,
+                    data,
+                },
+                1,
+            )
+        };
+        // Up to twice the bound fit before compaction, which can't merge across gaps
+        for i in 0..128 {
+            let _ = gapped_byte(2 * i + 1).unwrap();
+        }
+        assert_eq!(
+            gapped_byte(257).unwrap_err().code,
+            TransportErrorCode::INTERNAL_ERROR
+        );
+    }
+
     #[test]
     fn trivial_flow_control() {
         let mut client = StreamsState::new(
